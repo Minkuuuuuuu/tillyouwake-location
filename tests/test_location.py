@@ -114,6 +114,10 @@ class Tests(unittest.TestCase):
                     cfg.write_text(json.dumps(dict(CFG, generation=4)))  # toggled mid-request
                     return raw()
 
+                @property
+                def data(self):  # run() reads the device content dict (location + battery)
+                    return {"location": self.location}
+
             class Devices:
                 devices = {"dev1": Dev()}
                 def refresh(self, locate=True):
