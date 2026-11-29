@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import datetime
 import fcntl
 import json
 import logging
@@ -21,6 +22,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import zoneinfo
 from pathlib import Path
 from typing import Any, Callable
 
@@ -67,6 +69,14 @@ HOMEWARD_MIN_KM = 30.0            # trips that never got this far from home are 
 HOMEWARD_SHRINK_FRACTION = 0.2    # home distance down by a fifth of the trip's max (and ≥ 20 km): heading home
 HOMEWARD_SHRINK_MIN_KM = 20.0
 ROUTE_MAX = 40
+# 里程账 (her 2026-11-29 pick): when a trip ends, one line is appended to trips.jsonl in the state dir — date,
+# times, start/end city, cities passed, kilometres (the per-minute points chained, silences bridged straight),
+# top speed, vehicle, homeward. Append-only; nothing is ever rewritten. A quiet end (standing still) under
+# TRIP_MIN_KM is a false start by two noisy readings and is not written; a 「到了」 press always is. The gateway's
+# depart/arrive wakes and 月轮's 「里程」 tab read it; she chose to count from the first trip after install.
+TRIPS_FILE = "trips.jsonl"
+TRIP_MIN_KM = 1.0
+LEDGER_ZONE = zoneinfo.ZoneInfo("Asia/Shanghai")  # the ledger's "date" column
 PLACES = Path("/etc/tillyouwake-location/places.json")
 HOME_PLACE_NAMES = ("宿舍", "家")
 ADDRESS_RETRY = 300
@@ -313,6 +323,10 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
                     t["max_kmh"] = speed
         else:
             landing = jump_between(before, fix)
+        if t["active"] and landing is None:
+            # The ledger's kilometres: this leg's straight line, whatever the silence between the two points
+            # (a tunnel is bridged straight); nothing when the move hides inside the two error radii.
+            t["km"] = round(float(t.get("km") or 0.0) + _leg_km(before, fix), 2)
     addr = snap.get("address") if isinstance(snap.get("address"), dict) else {}
     city = addr.get("city") if isinstance(addr.get("city"), str) and addr.get("city") else None
     home_km = None
@@ -324,7 +338,7 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
                  left_city=None, start_city=city, ended_at=None, ended_by=None, end_city=None, end_text=None,
                  route=[{"city": city, "at": now}] if city else [], max_kmh=t.get("speed_kmh") if mode == "auto" else None,
                  vehicle=None, flight=None, homeward=False, homeward_at=None,
-                 home_km_start=home_km, home_km_max=home_km, end_home_km=None)
+                 home_km_start=home_km, home_km_max=home_km, end_home_km=None, km=0.0)
 
     def end(by: str) -> None:
         t.update(active=False, mode=None, still_since=None, fast_streak=0, ended_at=now, ended_by=by,
@@ -347,7 +361,8 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
         start("auto")
         t["max_kmh"] = None  # the stale ground speed from before the silence is not this trip's
     if landing and t["active"]:
-        t.update(vehicle="飞机", flight={**landing, "landed_at": now}, still_since=None)
+        t.update(vehicle="飞机", flight={**landing, "landed_at": now}, still_since=None,
+                 km=round(float(t.get("km") or 0.0) + float(landing["km"]), 2))
     if t["active"]:
         if city and city != t.get("entered_city"):
             t.update(left_city=t.get("entered_city"), entered_city=city, entered_at=now)
@@ -371,6 +386,67 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
         if t.get("still_since") and now - float(t["still_since"]) >= TRAVEL_STILL_SECONDS:
             end("still")
     return t
+
+
+def _leg_km(before: dict | None, fix: dict) -> float:
+    """Kilometres between two samples for the ledger: the straight line, but only the part that is not
+    explained by the two error radii (so a phone lying still adds nothing)."""
+    if not before or any(before.get(k) is None for k in ("latitude", "longitude")) \
+            or any(fix.get(k) is None for k in ("latitude", "longitude")):
+        return 0.0
+    dist = distance_m(before["latitude"], before["longitude"], fix["latitude"], fix["longitude"])
+    radii = float(before.get("accuracy_m") or 0) + float(fix.get("accuracy_m") or 0)
+    return dist / 1000.0 if dist > radii else 0.0
+
+
+def trip_ended(previous: dict | None, snap: dict) -> bool:
+    """True on the poll where a trip went from active to ended (either way)."""
+    was = previous.get("travel") if isinstance(previous, dict) and isinstance(previous.get("travel"), dict) else {}
+    now_t = snap.get("travel") if isinstance(snap.get("travel"), dict) else {}
+    return bool(was.get("active")) and not now_t.get("active") and now_t.get("ended_at") is not None
+
+
+def trip_record(travel: dict) -> dict | None:
+    """One ledger line for a trip that has just ended, or None when it was a quiet false start."""
+    km = round(float(travel.get("km") or 0.0), 1)
+    if travel.get("ended_by") != "button" and km < TRIP_MIN_KM:
+        return None
+    route = travel.get("route") if isinstance(travel.get("route"), list) else []
+    cities: list[str] = []
+    for stop in route:
+        city = stop.get("city") if isinstance(stop, dict) else None
+        if isinstance(city, str) and city and (not cities or cities[-1] != city):
+            cities.append(city)
+    since = travel.get("since")
+    ended = travel.get("ended_at")
+    flight = travel.get("flight") if isinstance(travel.get("flight"), dict) else None
+    max_kmh = travel.get("max_kmh")
+    if travel.get("vehicle") == "飞机" and flight and isinstance(flight.get("kmh"), (int, float)):
+        max_kmh = max(float(max_kmh or 0), float(flight["kmh"]))  # an average over the silence: 约
+    day = (datetime.datetime.fromtimestamp(float(since), LEDGER_ZONE).strftime("%Y-%m-%d")
+           if isinstance(since, (int, float)) else None)
+    return {
+        "date": day,
+        "since": since, "ended_at": ended, "ended_by": travel.get("ended_by"), "mode": travel.get("mode"),
+        "minutes": round((float(ended) - float(since)) / 60.0) if isinstance(since, (int, float)) and isinstance(ended, (int, float)) else None,
+        "start_city": travel.get("start_city"), "end_city": travel.get("end_city"),
+        "cities": cities, "cities_passed": max(0, len(cities) - 1),
+        "km": km, "max_kmh": round(float(max_kmh), 1) if isinstance(max_kmh, (int, float)) else None,
+        "max_is_average": bool(travel.get("vehicle") == "飞机"),
+        "vehicle": travel.get("vehicle"),
+        "homeward": bool(travel.get("homeward")), "end_home_km": travel.get("end_home_km"),
+    }
+
+
+def append_trip(path: Path, record: dict) -> None:
+    """Append one JSON line; the file is created 0640 like the snapshot."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _address_needed(snap: dict, now: float) -> bool:
@@ -953,6 +1029,15 @@ def run(config_path: Path = CONFIG) -> int:
         if not runnable(current) or current["generation"] != config["generation"]:
             log.info("location config_changed; exiting without publishing")
             return 0
+        if trip_ended(previous, snap):
+            record = trip_record(snap["travel"])
+            if record is not None:
+                try:
+                    append_trip(STATE_DIR / TRIPS_FILE, record)
+                    log.info("location trip_recorded by=%s km=%s vehicle=%s", record["ended_by"], record["km"],
+                             record["vehicle"] or "none")
+                except OSError as exc:
+                    log.warning("location trip_record_failed type=%s", type(exc).__name__)
         if auth_lost(snap):
             snap.update(status="needs_login")
             write_snapshot(latest, snap)
