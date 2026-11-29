@@ -132,7 +132,11 @@ def _format_travel(snapshot: dict, travel: dict, addr: dict, lat: float, lon: fl
     if addr.get("text") and addr.get("crs") == snapshot.get("source_crs"):
         if _distance_m(addr["lat"], addr["lon"], lat, lon) <= TRAVEL_ADDRESS_REUSE_M:
             near = str(addr["text"])[:200]
-    parts = ["在路上" + ("（她自己点的）" if travel.get("mode") == "manual" else ""),
+    # 11-29: the collector also guesses the vehicle, keeps the cities passed and notices the ride home.
+    vehicle = {"高铁": "高铁", "车": "大巴或普铁", "飞机": "飞机"}.get(str(travel.get("vehicle") or ""), "")
+    homeward = bool(travel.get("homeward"))
+    parts = [("回家路上" if homeward else "在路上") + ("（她自己点的）" if travel.get("mode") == "manual" else "")
+             + (f"，坐的是{vehicle}" if vehicle else ""),
              f"附近：{near}" if near else "地址未更新"]
     speed = travel.get("speed_kmh")
     if isinstance(speed, (int, float)) and isinstance(travel.get("speed_at"), (int, float)) \
@@ -145,6 +149,13 @@ def _format_travel(snapshot: dict, travel: dict, addr: dict, lat: float, lon: fl
         parts.append(f"刚过{travel['left_city']}（{_when(float(travel['entered_at']), now)} 进{travel.get('entered_city') or '下一个市'}）")
     elif travel.get("start_city"):
         parts.append(f"从{travel['start_city']}出发")
+    route = travel.get("route") if isinstance(travel.get("route"), list) else []
+    cities = [s.get("city") for s in route if isinstance(s, dict) and isinstance(s.get("city"), str) and s.get("city")]
+    if len(cities) > 2:
+        parts.append("一路经过" + "、".join(cities[1:-1]))
+    home_km = travel.get("home_km")
+    if homeward and isinstance(home_km, (int, float)) and home_km >= 1:
+        parts.append(f"离宿舍还有约 {round(float(home_km))} 公里")
     parts.append(f"设备定位：{when}；误差约{round(accuracy)}米")
     return "[位置] " + "；".join(parts) + _battery_part(snapshot, now) + "。"
 

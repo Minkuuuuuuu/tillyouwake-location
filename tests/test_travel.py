@@ -152,5 +152,106 @@ class Train(unittest.TestCase):
         self.assertNotIn("secret", str(snap["travel"]))
 
 
+class Extras(Train):
+    """11-29 follow-ups: the route and top speed for the arrival summary, the vehicle guess, the flight
+    landing, the homeward reading, and a subway-style silence that changes nothing."""
+
+    HOME = {"lat": 23.15, "lon": 113.33, "name": "宿舍"}
+
+    def ride_home(self, snap, t0, minutes, lat0, step, acc=10.0):
+        for i in range(1, minutes + 1):
+            t = t0 + 60 * i
+            snap = collector.poll_once(_config(), snap, t, lambda: _fix(t - 1, lat=lat0 + step * i, acc=acc),
+                                       self.geocode, None, home=self.HOME)
+        return snap, t
+
+    def test_route_top_speed_and_a_train_guess(self):
+        snap = collector.poll_once(_config(), None, 1000.0, lambda: _fix(999.0), self.geocode, None)
+        snap, t = self.ride(snap, 1000.0, 2)
+        self.assertTrue(snap["travel"]["active"])
+        self.assertEqual([r["city"] for r in snap["travel"]["route"]], ["广州市"])
+        snap, t = self.ride(snap, t, 20, lat0=23.15 + 0.09)   # north through 清远 into 韶关
+        self.assertEqual([r["city"] for r in snap["travel"]["route"]], ["广州市", "清远市", "韶关市"])
+        self.assertGreater(snap["travel"]["max_kmh"], 250)
+        self.assertEqual(snap["travel"]["vehicle"], "高铁")
+        arrived = {"state": "arrived", "at": t + 5}
+        snap = collector.poll_once(_config(), snap, t + 60, lambda: _fix(t + 59, lat=24.2), self.geocode, None,
+                                   travel_switch=arrived)
+        self.assertFalse(snap["travel"]["active"])
+        self.assertEqual(snap["travel"]["vehicle"], "高铁")             # the summary still knows what it was
+        self.assertEqual(len(snap["travel"]["route"]), 3)
+
+    def test_a_slow_ride_is_a_car(self):
+        snap = collector.poll_once(_config(), None, 1000.0, lambda: _fix(999.0), self.geocode, None)
+        snap, t = self.ride(snap, 1000.0, 6, step=0.015)   # ~100 km/h
+        self.assertTrue(snap["travel"]["active"])
+        self.assertLess(snap["travel"]["max_kmh"], 200)
+        self.assertEqual(snap["travel"]["vehicle"], "车")
+
+    def test_a_long_silence_ending_far_away_is_a_landing(self):
+        snap = collector.poll_once(_config(), None, 1000.0, lambda: _fix(999.0), self.geocode, None)
+        self.assertFalse(snap["travel"]["active"])
+        later = 1000.0 + 2 * 3600
+        snap = collector.poll_once(_config(), snap, later, lambda: _fix(later - 1, lat=31.2, lon=121.4),
+                                   self.geocode, None)     # ~1 300 km in two hours
+        self.assertTrue(snap["travel"]["active"])
+        self.assertEqual(snap["travel"]["mode"], "auto")
+        self.assertEqual(snap["travel"]["vehicle"], "飞机")
+        self.assertGreater(snap["travel"]["flight"]["km"], 1000)
+        self.assertEqual(snap["travel"]["flight"]["landed_at"], later)
+        self.assertIsNone(snap["travel"]["max_kmh"])
+        # ground samples afterwards do not turn the plane into a car
+        snap, t = self.ride(snap, later, 2, lat0=31.2, step=0.001)
+        self.assertEqual(snap["travel"]["vehicle"], "飞机")
+
+    def test_a_subway_silence_changes_nothing(self):
+        snap = collector.poll_once(_config(), None, 1000.0, lambda: _fix(999.0), self.geocode, None)
+        snap, t = self.ride(snap, 1000.0, 3)
+        self.assertTrue(snap["travel"]["active"])
+        quiet = t + 25 * 60   # 25 min without a fix, then 3 km further: no speed, no flight, no stillness
+        snap = collector.poll_once(_config(), snap, quiet, lambda: _fix(quiet - 1, lat=23.15 + 0.135 + 0.027),
+                                   self.geocode, None)
+        self.assertTrue(snap["travel"]["active"])
+        self.assertIsNone(snap["travel"].get("still_since"))
+        self.assertIsNone(snap["travel"].get("flight"))
+        self.assertEqual(snap["travel"]["vehicle"], "高铁")
+
+    def test_homeward_once_the_distance_home_clearly_shrinks(self):
+        snap = collector.poll_once(_config(), None, 1000.0, lambda: _fix(999.0), self.geocode, None, home=self.HOME)
+        snap, t = self.ride_home(snap, 1000.0, 12, lat0=23.15, step=0.045)   # ~60 km north of home
+        self.assertTrue(snap["travel"]["active"])
+        self.assertFalse(snap["travel"]["homeward"])
+        self.assertGreater(snap["travel"]["home_km"], 50)
+        far = snap["travel"]["home_km_max"]
+        # turning round: a few km back is not yet "homeward" …
+        snap, t = self.ride_home(snap, t, 2, lat0=23.15 + 0.045 * 12, step=-0.045)
+        self.assertFalse(snap["travel"]["homeward"])
+        # … a fifth of the way back is
+        snap, t = self.ride_home(snap, t, 4, lat0=23.15 + 0.045 * 10, step=-0.045)
+        self.assertTrue(snap["travel"]["homeward"])
+        self.assertGreater(snap["travel"]["homeward_at"], t - 4 * 60)   # flipped 20 km back, inside this leg
+        self.assertLessEqual(snap["travel"]["homeward_at"], t)
+        self.assertEqual(snap["travel"]["home_km_max"], far)
+        arrived = {"state": "arrived", "at": t + 5}
+        snap = collector.poll_once(_config(), snap, t + 60, lambda: _fix(t + 59), self.geocode, None,
+                                   travel_switch=arrived, home=self.HOME)
+        self.assertFalse(snap["travel"]["active"])
+        self.assertTrue(snap["travel"]["homeward"])
+        self.assertLess(snap["travel"]["end_home_km"], 1)
+
+    def test_home_point_reads_places_json(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "places.json"
+            p.write_text(json.dumps({"places": [{"id": "a", "name": "实验室", "lat": 1, "lon": 2},
+                                                {"id": "b", "name": "宿舍", "lat": "23.15", "lon": "113.33"}]}))
+            self.assertEqual(collector.home_point(p), {"lat": 23.15, "lon": 113.33, "name": "宿舍"})
+            p.write_text("{not json")
+            self.assertIsNone(collector.home_point(p))
+            self.assertIsNone(collector.home_point(Path(d) / "missing.json"))
+
+
 if __name__ == "__main__":
     unittest.main()

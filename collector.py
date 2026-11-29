@@ -54,6 +54,21 @@ TRAVEL_STILL_SECONDS = 30 * 60
 TRAVEL_SPEED_GAP_MAX = 600       # two samples further apart than this say nothing about speed
 TRAVEL_ADDRESS_ACCURACY_M = 2000
 _HEADINGS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
+# 11-29 additions (her picks from the follow-up list): the trip keeps a ``route`` of the cities she passed and
+# the top speed, guesses the ``vehicle`` from the speeds (高铁 / 车 / 飞机: a long silence that ends hundreds
+# of kilometres away is a flight landing), and notices the ride ``homeward`` when the distance to her home
+# place (宿舍 in places.json) has clearly started shrinking. The gateway only words things differently.
+TRAVEL_TRAIN_KMH = 200.0         # top speed at or above this: 高铁
+TRAVEL_CAR_KMH = 60.0            # top speed at or above this (but below the train line): 车 (大巴或普铁)
+FLIGHT_GAP_MIN_SECONDS = 20 * 60  # a jump counts as a flight only after this much silence …
+FLIGHT_JUMP_MIN_KM = 300.0        # … and at least this far …
+FLIGHT_MIN_KMH = 300.0            # … at least this fast on average
+HOMEWARD_MIN_KM = 30.0            # trips that never got this far from home are not "homeward" ones
+HOMEWARD_SHRINK_FRACTION = 0.2    # home distance down by a fifth of the trip's max (and ≥ 20 km): heading home
+HOMEWARD_SHRINK_MIN_KM = 20.0
+ROUTE_MAX = 40
+PLACES = Path("/etc/tillyouwake-location/places.json")
+HOME_PLACE_NAMES = ("宿舍", "家")
 ADDRESS_RETRY = 300
 FUTURE_SLACK = 30
 CRS = ("wgs84", "gcj02")
@@ -221,13 +236,60 @@ def speed_between(before: dict | None, fix: dict) -> tuple[float | None, str | N
     return round(sure / gap * 3.6, 1), heading
 
 
-def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: float) -> dict:
-    """Her 在路上 state, kept in the snapshot. ``before`` is the previous sample (for speed), ``switch`` the
-    App's ``travel_switch`` from config.json ({"state": "on"|"arrived", "at": ts}), consumed once by ``at``.
+def home_point(path: Path | None = None) -> dict | None:
+    """Her home from places.json (the first place named 宿舍/家): {"lat", "lon", "name"}; None when absent."""
+    try:
+        data = json.loads(Path(path or PLACES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    places = data.get("places") if isinstance(data, dict) else None
+    for place in places if isinstance(places, list) else []:
+        if isinstance(place, dict) and place.get("name") in HOME_PLACE_NAMES:
+            try:
+                return {"lat": float(place["lat"]), "lon": float(place["lon"]), "name": str(place["name"])}
+            except (KeyError, TypeError, ValueError):
+                continue
+    return None
 
-    Enter: TRAVEL_FAST_STREAK fast readings in a row (auto) or the switch (manual). Leave: the switch says
-    arrived (``ended_by`` "button" — the gateway tells 祂) or TRAVEL_STILL_SECONDS below the slow speed
-    (``ended_by`` "still" — quiet). ``entered_city``/``left_city`` follow the address's city while active.
+
+def jump_between(before: dict | None, fix: dict) -> dict | None:
+    """A flight landing seen from the ground: the two samples are a long silence apart and hundreds of
+    kilometres away from each other, fast enough on average that nothing on rails explains it.
+    {"km", "gap_s", "kmh", "from": (lat, lon)} or None."""
+    if not before or not all(k in before for k in ("latitude", "longitude", "sampled_at")):
+        return None
+    gap = float(fix["sampled_at"]) - float(before["sampled_at"])
+    if gap < FLIGHT_GAP_MIN_SECONDS:
+        return None
+    km = distance_m(before["latitude"], before["longitude"], fix["latitude"], fix["longitude"]) / 1000.0
+    kmh = km / gap * 3600.0
+    if km < FLIGHT_JUMP_MIN_KM or kmh < FLIGHT_MIN_KMH:
+        return None
+    return {"km": round(km, 1), "gap_s": round(gap), "kmh": round(kmh),
+            "from": (before["latitude"], before["longitude"])}
+
+
+def _vehicle_guess(max_kmh: Any) -> str | None:
+    if not isinstance(max_kmh, (int, float)):
+        return None
+    if max_kmh >= TRAVEL_TRAIN_KMH:
+        return "高铁"
+    if max_kmh >= TRAVEL_CAR_KMH:
+        return "车"
+    return None
+
+
+def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: float, home: dict | None = None) -> dict:
+    """Her 在路上 state, kept in the snapshot. ``before`` is the previous sample (for speed), ``switch`` the
+    App's ``travel_switch`` from config.json ({"state": "on"|"arrived", "at": ts}), consumed once by ``at``,
+    ``home`` her home place ({"lat", "lon"}) for the homeward reading.
+
+    Enter: TRAVEL_FAST_STREAK fast readings in a row (auto), the switch (manual), or a flight landing (auto,
+    ``vehicle`` 飞机). Leave: the switch says arrived (``ended_by`` "button" — the gateway tells 祂) or
+    TRAVEL_STILL_SECONDS below the slow speed (``ended_by`` "still" — quiet). ``entered_city``/``left_city``
+    follow the address's city while active; ``route`` keeps every city in order, ``max_kmh`` the top speed,
+    ``vehicle`` the guess (高铁 / 车 / 飞机), ``home_km`` the distance home and ``homeward`` whether that
+    distance has clearly started shrinking on this trip.
     """
     t = dict(snap.get("travel") or {}) if isinstance(snap.get("travel"), dict) else {}
     t.setdefault("active", False)
@@ -235,6 +297,7 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
     t.setdefault("switch_at", 0)
     fix = {k: snap.get(k) for k in ("latitude", "longitude", "accuracy_m", "sampled_at")}
     new_sample = before is None or fix["sampled_at"] != before.get("sampled_at")
+    landing = None
     if new_sample and fix["sampled_at"] is not None:
         speed, heading = speed_between(before, fix)
         if speed is not None:
@@ -246,16 +309,26 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
                     t["still_since"] = t["still_since"] or now
                 else:
                     t["still_since"] = None
+                if speed > float(t.get("max_kmh") or 0):
+                    t["max_kmh"] = speed
+        else:
+            landing = jump_between(before, fix)
     addr = snap.get("address") if isinstance(snap.get("address"), dict) else {}
     city = addr.get("city") if isinstance(addr.get("city"), str) and addr.get("city") else None
+    home_km = None
+    if home and fix["latitude"] is not None and fix["longitude"] is not None:
+        home_km = round(distance_m(fix["latitude"], fix["longitude"], home["lat"], home["lon"]) / 1000.0, 1)
 
     def start(mode: str) -> None:
         t.update(active=True, mode=mode, since=now, still_since=None, entered_city=city, entered_at=now,
-                 left_city=None, start_city=city, ended_at=None, ended_by=None, end_city=None, end_text=None)
+                 left_city=None, start_city=city, ended_at=None, ended_by=None, end_city=None, end_text=None,
+                 route=[{"city": city, "at": now}] if city else [], max_kmh=t.get("speed_kmh") if mode == "auto" else None,
+                 vehicle=None, flight=None, homeward=False, homeward_at=None,
+                 home_km_start=home_km, home_km_max=home_km, end_home_km=None)
 
     def end(by: str) -> None:
         t.update(active=False, mode=None, still_since=None, fast_streak=0, ended_at=now, ended_by=by,
-                 end_city=city, end_text=str(addr.get("text") or "")[:80] or None)
+                 end_city=city, end_text=str(addr.get("text") or "")[:80] or None, end_home_km=home_km)
 
     # The App's switch, once per write.
     if switch and isinstance(switch.get("at"), (int, float)) and float(switch["at"]) > float(t["switch_at"] or 0):
@@ -268,9 +341,33 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
             t["fast_streak"] = 0  # pressed while already off: just make sure auto does not re-enter at once
     if not t["active"] and t["fast_streak"] >= TRAVEL_FAST_STREAK:
         start("auto")
+    if landing and not t["active"] and t.get("ended_at") != now:
+        # She was last seen hundreds of kilometres away a long silence ago: she has just landed. A trip that
+        # the button ended in this same poll stays ended; otherwise the landing opens one.
+        start("auto")
+        t["max_kmh"] = None  # the stale ground speed from before the silence is not this trip's
+    if landing and t["active"]:
+        t.update(vehicle="飞机", flight={**landing, "landed_at": now}, still_since=None)
     if t["active"]:
         if city and city != t.get("entered_city"):
             t.update(left_city=t.get("entered_city"), entered_city=city, entered_at=now)
+            route = list(t.get("route") or [])
+            if not route or route[-1].get("city") != city:
+                route.append({"city": city, "at": now})
+            t["route"] = route[-ROUTE_MAX:]
+        elif city and not t.get("route"):
+            t["route"] = [{"city": city, "at": now}]
+        if t.get("vehicle") != "飞机":
+            t["vehicle"] = _vehicle_guess(t.get("max_kmh"))
+        if home_km is not None:
+            t["home_km"] = home_km
+            if t.get("home_km_start") is None:
+                t["home_km_start"] = home_km
+            t["home_km_max"] = max(float(t.get("home_km_max") or 0), home_km)
+            far = float(t["home_km_max"])
+            if (not t.get("homeward") and far >= HOMEWARD_MIN_KM
+                    and far - home_km >= max(HOMEWARD_SHRINK_MIN_KM, HOMEWARD_SHRINK_FRACTION * far)):
+                t.update(homeward=True, homeward_at=now)
         if t.get("still_since") and now - float(t["still_since"]) >= TRAVEL_STILL_SECONDS:
             end("still")
     return t
@@ -292,12 +389,14 @@ def _address_needed(snap: dict, now: float) -> bool:
 
 def poll_once(config: dict, previous: dict | None, now: float,
               fetch: Callable[[], Any], geocode: Callable[[float, float, str], str] | None,
-              weather: Callable[..., dict] | None = None, travel_switch: dict | None = None) -> dict:
+              weather: Callable[..., dict] | None = None, travel_switch: dict | None = None,
+              home: dict | None = None) -> dict:
     """One poll. ``fetch`` returns the raw Find My location dict or device content dict (with 'location' key);
     ``geocode`` -> address text (and, when it is the AMap one, leaves the district code on ``geocode.last_adcode``,
     its name on ``geocode.last_district`` and the city on ``geocode.last_city``); ``weather(lat, lon, forecast=)``
     -> the sky over her point, asked only when the stored one is stale and only once the district is known;
-    ``travel_switch`` is the App's 在路上 switch from the live config (see ``_travel_step``)."""
+    ``travel_switch`` is the App's 在路上 switch from the live config and ``home`` her home place from
+    places.json (see ``_travel_step``)."""
     gen, device, crs = config["generation"], config["device_id"], config["source_crs"]
     prev = previous if (isinstance(previous, dict) and previous.get("generation") == gen
                         and previous.get("device_id") == device and previous.get("source_crs") == crs) else None
@@ -347,7 +446,7 @@ def poll_once(config: dict, previous: dict | None, now: float,
             except Exception as exc:  # noqa: BLE001 - coordinates stay valid without an address
                 addr.update(retry_at=now + ADDRESS_RETRY, error="geocode_failed:" + type(exc).__name__)
             snap["address"] = addr
-        snap["travel"] = _travel_step(snap, before, travel_switch, now)
+        snap["travel"] = _travel_step(snap, before, travel_switch, now, home=home)
         if weather is not None:
             sky = _weather_step(snap, now, weather)
             if sky is not None:
@@ -848,7 +947,8 @@ def run(config_path: Path = CONFIG) -> int:
 
         live = read_config(config_path) or {}
         switch = live.get("travel_switch") if isinstance(live.get("travel_switch"), dict) else None
-        snap = poll_once(config, previous, time.time(), fetch, geocode, weather, travel_switch=switch)
+        snap = poll_once(config, previous, time.time(), fetch, geocode, weather, travel_switch=switch,
+                         home=home_point())
         current = read_config(config_path)  # a late result never crosses a toggle
         if not runnable(current) or current["generation"] != config["generation"]:
             log.info("location config_changed; exiting without publishing")

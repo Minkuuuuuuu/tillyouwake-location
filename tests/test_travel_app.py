@@ -45,6 +45,23 @@ class TravelLine(unittest.TestCase):
         stale_speed = dict(SNAP, travel=dict(TRAVEL, speed_at=NOW - 400))
         self.assertNotIn("km/h", plugin.format_location(plugin.current(CFG, stale_speed), NOW))
 
+    def test_vehicle_route_and_the_road_home(self):
+        # 11-29 follow-ups: the collector's vehicle guess, the cities passed, and the homeward reading
+        travel = dict(TRAVEL, vehicle="高铁", homeward=True, home_km=118.6,
+                      route=[{"city": "韶关市", "at": NOW - 1500}, {"city": "清远市", "at": NOW - 900},
+                             {"city": "广州市", "at": NOW - 600}, {"city": "清远市", "at": NOW - 300}])
+        line = plugin.format_location(plugin.current(CFG, dict(SNAP, travel=travel)), NOW)
+        self.assertTrue(line.startswith("[位置] 回家路上，坐的是高铁；附近：广东省清远市清城区某镇某村；约 281 km/h 往东北；"))
+        self.assertIn("一路经过清远市、广州市", line)
+        self.assertIn("离宿舍还有约 119 公里", line)
+        # a short trip: no "经过", not homeward: no distance, an unknown vehicle: nothing said about it
+        plain = plugin.format_location(plugin.current(CFG, dict(SNAP, travel=dict(TRAVEL, route=[{"city": "广州市", "at": 1}]))), NOW)
+        self.assertNotIn("经过", plain)
+        self.assertNotIn("离宿舍", plain)
+        self.assertTrue(plain.startswith("[位置] 在路上；"))
+        plane = plugin.format_location(plugin.current(CFG, dict(SNAP, travel=dict(TRAVEL, vehicle="飞机"))), NOW)
+        self.assertIn("坐的是飞机", plane)
+
     def test_off_the_road_is_the_ordinary_line(self):
         snap = dict(SNAP, travel=dict(TRAVEL, active=False), accuracy_m=20.0, latitude=23.66, longitude=113.04)
         line = plugin.format_location(plugin.current(CFG, snap), NOW)
