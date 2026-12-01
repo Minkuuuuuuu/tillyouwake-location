@@ -253,5 +253,36 @@ class Extras(Train):
             self.assertIsNone(collector.home_point(Path(d) / "missing.json"))
 
 
+class DeviceContent(Train):
+    """What the live device really hands over: the location inside a device-content dict next to the
+    battery. Speed, kilometres and the auto-enter must still see the previous fix (a battery read used to
+    overwrite that variable, and every live trip came out as 0 km, no speed, no vehicle)."""
+
+    def content(self, ts, lat):
+        return {"location": _fix(ts, lat=lat), "batteryLevel": 0.5, "batteryStatus": "NotCharging"}
+
+    def test_speed_and_kilometres_survive_the_battery_read(self):
+        snap = collector.poll_once(_config(), None, 1000.0, lambda: self.content(999.0, 23.15), self.geocode, None)
+        self.assertEqual(snap["battery"]["level"], 0.5)
+        t = 1000.0
+        for i in range(1, 4):   # ~5 km north every minute, ~300 km/h
+            t = 1000.0 + 60 * i
+            lat = 23.15 + 0.045 * i
+            snap = collector.poll_once(_config(), snap, t, lambda: self.content(t - 1, lat), self.geocode, None)
+        self.assertTrue(snap["travel"]["active"])
+        self.assertEqual(snap["travel"]["mode"], "auto")
+        self.assertGreater(snap["travel"]["speed_kmh"], 250)
+        self.assertGreater(snap["travel"]["max_kmh"], 250)
+        self.assertEqual(snap["travel"]["vehicle"], "高铁")
+        self.assertGreater(snap["travel"]["km"], 4.0)   # the first leg after entering (~5 km) is counted
+        arrived = {"state": "arrived", "at": t + 5}
+        snap = collector.poll_once(_config(), snap, t + 60, lambda: self.content(t + 59, 23.15 + 0.045 * 4),
+                                   self.geocode, None, travel_switch=arrived)
+        record = collector.trip_record(snap["travel"])
+        self.assertGreater(record["km"], 9.0)
+        self.assertEqual(record["mode"], "auto")        # the ledger keeps how the trip began
+        self.assertEqual(record["vehicle"], "高铁")
+
+
 if __name__ == "__main__":
     unittest.main()

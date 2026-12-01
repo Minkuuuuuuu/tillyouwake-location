@@ -100,7 +100,8 @@ class Ledger(unittest.TestCase):
             collector.append_trip(path, {"date": "2026-11-29", "km": 1})
             collector.append_trip(path, {"date": "2026-11-30", "km": 2})
             self.assertEqual([json.loads(x)["km"] for x in path.read_text().splitlines()], [1, 2])
-            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode) & 0o077, 0)
+            # 0640 by design (月轮 reads it through the group); never world-readable, whatever the umask.
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode) & 0o007, 0)
 
     def test_poll_sequence_writes_once_on_the_ending_poll(self):
         with tempfile.TemporaryDirectory() as d:

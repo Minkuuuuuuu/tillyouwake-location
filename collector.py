@@ -341,7 +341,7 @@ def _travel_step(snap: dict, before: dict | None, switch: dict | None, now: floa
                  home_km_start=home_km, home_km_max=home_km, end_home_km=None, km=0.0)
 
     def end(by: str) -> None:
-        t.update(active=False, mode=None, still_since=None, fast_streak=0, ended_at=now, ended_by=by,
+        t.update(active=False, mode=None, mode_was=t.get("mode"), still_since=None, fast_streak=0, ended_at=now, ended_by=by,
                  end_city=city, end_text=str(addr.get("text") or "")[:80] or None, end_home_km=home_km)
 
     # The App's switch, once per write.
@@ -427,7 +427,8 @@ def trip_record(travel: dict) -> dict | None:
            if isinstance(since, (int, float)) else None)
     return {
         "date": day,
-        "since": since, "ended_at": ended, "ended_by": travel.get("ended_by"), "mode": travel.get("mode"),
+        "since": since, "ended_at": ended, "ended_by": travel.get("ended_by"),
+        "mode": travel.get("mode") or travel.get("mode_was"),  # end() has already cleared ``mode``
         "minutes": round((float(ended) - float(since)) / 60.0) if isinstance(since, (int, float)) and isinstance(ended, (int, float)) else None,
         "start_city": travel.get("start_city"), "end_city": travel.get("end_city"),
         "cities": cities, "cities_passed": max(0, len(cities) - 1),
@@ -499,9 +500,11 @@ def poll_once(config: dict, previous: dict | None, now: float,
         if isinstance(raw, dict) and "batteryLevel" in raw:
             battery = normalize_battery(raw, now)
             if battery is not None:
-                before = snap.get("battery") if isinstance(snap.get("battery"), dict) else None
-                if (before is None or before.get("charging") != battery["charging"]
-                        or abs(float(before.get("level") or 0) - battery["level"]) >= 0.05):
+                # Not ``before``: that name is the previous *fix*, which the travel step below still needs
+                # for speed and kilometres (reusing it here once left every live trip at 0 km, no speed).
+                prev_battery = snap.get("battery") if isinstance(snap.get("battery"), dict) else None
+                if (prev_battery is None or prev_battery.get("charging") != battery["charging"]
+                        or abs(float(prev_battery.get("level") or 0) - battery["level"]) >= 0.05):
                     log.info("location battery level=%s charging=%s", battery["level"], battery["charging"])
                 snap["battery"] = battery
     except Exception as exc:  # noqa: BLE001 - one failed poll must not kill the loop
