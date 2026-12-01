@@ -54,6 +54,7 @@ TRAVEL_SLOW_KMH = 15.0
 TRAVEL_FAST_STREAK = 2
 TRAVEL_STILL_SECONDS = 30 * 60
 TRAVEL_SPEED_GAP_MAX = 600       # two samples further apart than this say nothing about speed
+TRAVEL_SPEED_GAP_MIN = 30        # ...and two closer than this neither: a 180 m GPS hop over 4 s read as 135 km/h
 TRAVEL_ADDRESS_ACCURACY_M = 2000
 _HEADINGS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
 # 11-29 additions (her picks from the follow-up list): the trip keeps a ``route`` of the cities she passed and
@@ -232,11 +233,11 @@ def bearing_text(lat1: float, lon1: float, lat2: float, lon2: float) -> str:
 
 def speed_between(before: dict | None, fix: dict) -> tuple[float | None, str | None]:
     """(km/h, heading) between the previous sample and this one, or (None, None) when the two say
-    nothing: same sample, too far apart in time, or a move smaller than the two error radii."""
+    nothing: same sample, too close or too far apart in time, or a move smaller than the two error radii."""
     if not before or not all(k in before for k in ("latitude", "longitude", "accuracy_m", "sampled_at")):
         return None, None
     gap = float(fix["sampled_at"]) - float(before["sampled_at"])
-    if gap <= 0 or gap > TRAVEL_SPEED_GAP_MAX:
+    if gap < TRAVEL_SPEED_GAP_MIN or gap > TRAVEL_SPEED_GAP_MAX:
         return None, None
     dist = distance_m(before["latitude"], before["longitude"], fix["latitude"], fix["longitude"])
     sure = dist - (float(before["accuracy_m"]) + float(fix["accuracy_m"]))

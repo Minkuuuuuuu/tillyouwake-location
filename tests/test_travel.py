@@ -284,5 +284,20 @@ class DeviceContent(Train):
         self.assertEqual(record["vehicle"], "高铁")
 
 
+class CloseSamples(unittest.TestCase):
+    """Two fixes a few seconds apart: a small GPS hop divided by a tiny gap is not a speed (a bike ride
+    once got 135 km/h and a 车 label from a 180 m hop over 4 s). The next minute's sample still counts."""
+
+    def test_a_hop_over_a_few_seconds_is_not_a_speed(self):
+        before = {"latitude": 23.15, "longitude": 113.33, "accuracy_m": 14.0, "sampled_at": 1000.0}
+        hop = {"latitude": 23.15 + 0.0016, "longitude": 113.33, "accuracy_m": 13.0, "sampled_at": 1004.0}
+        self.assertEqual(collector.speed_between(before, hop), (None, None))
+        minute = {"latitude": 23.15 + 0.0016, "longitude": 113.33, "accuracy_m": 13.0, "sampled_at": 1060.0}
+        speed, heading = collector.speed_between(before, minute)
+        self.assertGreater(speed, 5)
+        self.assertLess(speed, 15)
+        self.assertEqual(heading, "北")
+
+
 if __name__ == "__main__":
     unittest.main()
